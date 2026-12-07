@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { parseConfig } from "../extensions/config.ts";
-import { formatStatus } from "../extensions/index.ts";
+import { formatStatus, isWorkspaceTrusted } from "../extensions/index.ts";
 
 test("unconfigured status never implies ambient default routing or enabled automation", () => {
   for (const trusted of [false, true]) {
@@ -37,4 +37,23 @@ test("explicitly disabled automation stays off regardless of trust", () => {
   assert.match(status, /auto recall: off \(configured\)/);
   assert.match(status, /auto capture: off \(configured\)/);
   assert.match(status, /hook flow: off/);
+});
+
+test("isWorkspaceTrusted accepts Pi native project trust without env var", () => {
+  assert.equal(isWorkspaceTrusted({ isProjectTrusted: () => true }, {}), true);
+});
+
+test("isWorkspaceTrusted falls back to BASIC_MEMORY_PI_TRUST_WORKSPACE=1 when Pi trust is false or unavailable", () => {
+  assert.equal(
+    isWorkspaceTrusted({ isProjectTrusted: () => false }, { BASIC_MEMORY_PI_TRUST_WORKSPACE: "1" }),
+    true,
+  );
+  assert.equal(isWorkspaceTrusted({}, { BASIC_MEMORY_PI_TRUST_WORKSPACE: "1" }), true);
+  assert.equal(isWorkspaceTrusted(undefined, { BASIC_MEMORY_PI_TRUST_WORKSPACE: "1" }), true);
+});
+
+test("isWorkspaceTrusted returns false when neither Pi trust nor env var is enabled", () => {
+  assert.equal(isWorkspaceTrusted({ isProjectTrusted: () => false }, {}), false);
+  assert.equal(isWorkspaceTrusted({}, {}), false);
+  assert.equal(isWorkspaceTrusted(undefined, { BASIC_MEMORY_PI_TRUST_WORKSPACE: "0" }), false);
 });

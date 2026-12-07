@@ -155,6 +155,17 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export type TrustAwareContext = {
+  isProjectTrusted?: () => boolean;
+};
+
+export function isWorkspaceTrusted(
+  ctx?: TrustAwareContext,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return ctx?.isProjectTrusted?.() === true || env.BASIC_MEMORY_PI_TRUST_WORKSPACE === "1";
+}
+
 export function formatStatus(cfg: BasicMemoryPiConfig, workspaceTrusted: boolean): string {
   const configured = Boolean(cfg.project || cfg.projectId);
   const blocked = !configured ? "no project mapping" : !workspaceTrusted ? "workspace not trusted" : undefined;
@@ -173,7 +184,7 @@ export function formatStatus(cfg: BasicMemoryPiConfig, workspaceTrusted: boolean
   ];
   if (!configured) lines.push("Run /skill:basic-memory-pi-setup to choose an explicit project.");
   if (!workspaceTrusted) {
-    lines.push("To enable workspace automation, trust this workspace by setting BASIC_MEMORY_PI_TRUST_WORKSPACE=1 in Pi's environment.");
+    lines.push("To enable workspace automation, trust this project in Pi or set BASIC_MEMORY_PI_TRUST_WORKSPACE=1 in Pi's environment.");
   }
   return lines.join("\n");
 }
@@ -340,8 +351,8 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     return Boolean(cfg.project || cfg.projectId);
   }
 
-  function canUseProjectAutomatically(): boolean {
-    return hasProjectMapping() && process.env.BASIC_MEMORY_PI_TRUST_WORKSPACE === "1";
+  function canUseProjectAutomatically(ctx: TrustAwareContext): boolean {
+    return hasProjectMapping() && isWorkspaceTrusted(ctx);
   }
 
   async function refreshConfig(ctx: ExtensionContext): Promise<void> {
@@ -374,7 +385,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   }
 
   async function reconcileMcpRegistration(ctx: ExtensionContext): Promise<void> {
-    if (configError || cfg.transport !== "mcp" || !canUseProjectAutomatically()) {
+    if (configError || cfg.transport !== "mcp" || !canUseProjectAutomatically(ctx)) {
       await disposeCurrentMcp();
       return;
     }
@@ -404,10 +415,10 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
       return;
     }
 
-    if (cfg.transport === "mcp" && !canUseProjectAutomatically()) {
+    if (cfg.transport === "mcp" && !canUseProjectAutomatically(ctx)) {
       notify(
         ctx,
-        "Basic Memory MCP mode requires an explicit project mapping and BASIC_MEMORY_PI_TRUST_WORKSPACE=1.",
+        "Basic Memory MCP mode requires an explicit project mapping and a trusted workspace (trust this project in Pi or set BASIC_MEMORY_PI_TRUST_WORKSPACE=1).",
         "warning",
       );
     }
@@ -420,7 +431,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     await refreshConfig(ctx);
     if (!cfg.autoRecall || recalledThisSession || configError) return;
-    if (!canUseProjectAutomatically()) return;
+    if (!canUseProjectAutomatically(ctx)) return;
     recalledThisSession = true;
     try {
       const content = cfg.useHookFlow
@@ -437,7 +448,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
 
   pi.on("session_before_compact", async (event, ctx) => {
     await refreshConfig(ctx);
-    if (!cfg.autoCapture || !cfg.useHookFlow || configError || !canUseProjectAutomatically()) return;
+    if (!cfg.autoCapture || !cfg.useHookFlow || configError || !canUseProjectAutomatically(ctx)) return;
     try {
       const message = await runHook(
         cfg,
@@ -455,7 +466,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
 
   pi.on("agent_settled", async (_event, ctx) => {
     await refreshConfig(ctx);
-    if (!cfg.autoCapture || configError || !canUseProjectAutomatically()) return;
+    if (!cfg.autoCapture || configError || !canUseProjectAutomatically(ctx)) return;
     const text = extractSessionTurns(ctx.sessionManager.getBranch() as unknown[])
       .map((turn) => turn.text)
       .join("\n");
@@ -480,7 +491,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
         notify(ctx, configError, "error");
         return;
       }
-      notify(ctx, formatStatus(cfg, process.env.BASIC_MEMORY_PI_TRUST_WORKSPACE === "1"), "info");
+      notify(ctx, formatStatus(cfg, isWorkspaceTrusted(ctx)), "info");
     },
   });
 
@@ -524,7 +535,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     async execute(_toolCallId, params: { title?: string }, signal, _onUpdate, ctx) {
       await refreshConfig(ctx);
       requireValidConfig();
-      if (!canUseProjectAutomatically()) {
+      if (!canUseProjectAutomatically(ctx)) {
         throw new Error("Basic Memory workspace automation is not trusted");
       }
       const message = await captureSession(cfg, ctx, params.title, signal);
@@ -543,7 +554,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     async execute(_toolCallId, params: { query?: string }, signal, _onUpdate, ctx) {
       await refreshConfig(ctx);
       requireValidConfig();
-      const content = canUseProjectAutomatically()
+      const content = canUseProjectAutomatically(ctx)
         ? await buildRecall(cfg, params.query, signal)
         : SETUP_GUIDANCE;
       return { content: [{ type: "text", text: content }], details: { transport: cfg.transport } };
