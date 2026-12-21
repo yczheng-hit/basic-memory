@@ -195,6 +195,53 @@ export function recallFenceFor(content: string): string {
   return "`".repeat(Math.max(3, longestRun + 1));
 }
 
+const AUTO_CAPTURE_MIN_TURNS_BETWEEN = 8;
+
+export function shouldAutoRecall(branch: readonly unknown[]): boolean {
+  for (const raw of branch) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as {
+      type?: string;
+      customType?: string;
+      message?: { role?: string };
+    };
+    if ((entry.type === "custom_message" || entry.type === "custom") && entry.customType === ENTRY_TYPE) {
+      return false;
+    }
+    if (entry.type === "message" && entry.message?.role === "assistant") {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function formatAutoRecallContent(content: string): string {
+  const trimmed = content.trimStart();
+  return trimmed ? `\n\n${trimmed}` : "";
+}
+
+export function shouldAutoCaptureOnSettled(
+  branch: readonly unknown[],
+  minChars: number,
+  minTurnsBetween = AUTO_CAPTURE_MIN_TURNS_BETWEEN,
+): boolean {
+  let lastCaptureIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i] as { type?: string; customType?: string; data?: { kind?: string } } | undefined;
+    if (entry?.type === "custom" && entry.customType === ENTRY_TYPE && entry.data?.kind === "capture") {
+      lastCaptureIdx = i;
+      break;
+    }
+  }
+  const slice = lastCaptureIdx >= 0 ? branch.slice(lastCaptureIdx + 1) : branch;
+  const recentTurns = extractSessionTurns(slice as unknown[]);
+  if (lastCaptureIdx >= 0 && recentTurns.length < minTurnsBetween) {
+    return false;
+  }
+  const text = recentTurns.map((turn) => turn.text).join("\n");
+  return text.length >= minChars;
+}
+
 function registerBasicMemoryMcp(
   pi: ExtensionAPI,
   cfg: BasicMemoryPiConfig,
@@ -342,7 +389,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   let mcpRegistration: { dispose(): Promise<void> } | undefined;
   let mcpRegistrationKey: string | undefined;
   let recalledThisSession = false;
-
+  let prefetchedStartupRecall: Promise<string | undefined> | undefined;
   function requireValidConfig(): void {
     if (configError) throw new Error(configError);
   }
@@ -408,6 +455,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
       notify(ctx, `Basic Memory MCP cleanup failed: ${formatError(error)}`, "warning");
     }
     recalledThisSession = false;
+    prefetchedStartupRecall = undefined;
     await refreshConfig(ctx);
 
     if (configError) {
@@ -422,9 +470,21 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
         "warning",
       );
     }
+
+    // Prefetch startup recall asynchronously while the user types so first-turn TTFT is not blocked.
+    if (
+      cfg.autoRecall &&
+      cfg.useHookFlow &&
+      canUseProjectAutomatically(ctx) &&
+      shouldAutoRecall(ctx.sessionManager.getBranch() as unknown[])
+    ) {
+      const snapshotCfg = { ...cfg };
+      prefetchedStartupRecall = runHook(snapshotCfg, ctx, "session-start", "startup").catch(() => undefined);
+    }
   });
 
   pi.on("session_shutdown", async () => {
+    prefetchedStartupRecall = undefined;
     await disposeCurrentMcp();
   });
 
@@ -433,14 +493,19 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     if (!cfg.autoRecall || recalledThisSession || configError) return;
     if (!canUseProjectAutomatically(ctx)) return;
     recalledThisSession = true;
+    const prefetched = prefetchedStartupRecall;
+    prefetchedStartupRecall = undefined;
+    if (!shouldAutoRecall(ctx.sessionManager.getBranch() as unknown[])) return;
     try {
       const content = cfg.useHookFlow
-        ? await runHook(cfg, ctx, "session-start", "startup", ctx.signal)
+        ? (prefetched ? await prefetched : await runHook(cfg, ctx, "session-start", "startup", ctx.signal))
         : hasProjectMapping()
           ? await buildRecall(cfg, deriveUserRequest(event.prompt), ctx.signal)
           : SETUP_GUIDANCE;
       if (!content) return;
-      return { message: { customType: ENTRY_TYPE, content, display: true } };
+      const formatted = formatAutoRecallContent(content);
+      if (!formatted) return;
+      return { message: { customType: ENTRY_TYPE, content: formatted, display: false } };
     } catch (error) {
       notify(ctx, `Basic Memory recall failed: ${formatError(error)}`, "warning");
     }
@@ -465,19 +530,17 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
+    if (!ctx.hasUI) return;
     await refreshConfig(ctx);
     if (!cfg.autoCapture || configError || !canUseProjectAutomatically(ctx)) return;
-    const text = extractSessionTurns(ctx.sessionManager.getBranch() as unknown[])
-      .map((turn) => turn.text)
-      .join("\n");
-    if (text.length < cfg.captureMinChars) return;
+    const branch = ctx.sessionManager.getBranch() as unknown[];
+    if (!shouldAutoCaptureOnSettled(branch, cfg.captureMinChars)) return;
     try {
       const message = cfg.useHookFlow
         ? await runHook(cfg, ctx, "pre-compact", "settled", ctx.signal)
         : await captureSession(cfg, ctx, undefined, ctx.signal);
       if (!message) return;
       pi.appendEntry(ENTRY_TYPE, { kind: "capture", message, at: new Date().toISOString() });
-      notify(ctx, message, "info");
     } catch (error) {
       notify(ctx, `Basic Memory capture failed: ${formatError(error)}`, "warning");
     }
