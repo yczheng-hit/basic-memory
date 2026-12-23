@@ -485,8 +485,12 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     }
   });
 
+  let settledCaptureAbort: AbortController | undefined;
+
   pi.on("session_shutdown", async () => {
     prefetchedStartupRecall = undefined;
+    settledCaptureAbort?.abort();
+    settledCaptureAbort = undefined;
     await disposeCurrentMcp();
   });
 
@@ -534,21 +538,35 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("agent_settled", async (_event, ctx) => {
+  pi.on("agent_settled", (_event, ctx) => {
     if (!ctx.hasUI) return;
-    await refreshConfig(ctx);
-    if (!cfg.autoCapture || configError || !canUseProjectAutomatically(ctx)) return;
-    const branch = ctx.sessionManager.getBranch() as unknown[];
-    if (!shouldAutoCaptureOnSettled(branch, cfg.captureMinChars)) return;
-    try {
-      const message = cfg.useHookFlow
-        ? await runHook(cfg, ctx, "pre-compact", "settled", ctx.signal)
-        : await captureSession(cfg, ctx, undefined, ctx.signal);
-      if (!message) return;
-      pi.appendEntry(ENTRY_TYPE, { kind: "capture", message, at: new Date().toISOString() });
-    } catch (error) {
-      notify(ctx, `Basic Memory capture failed: ${formatError(error)}`, "warning");
-    }
+    settledCaptureAbort?.abort();
+    const controller = new AbortController();
+    settledCaptureAbort = controller;
+    const timeout = setTimeout(() => controller.abort(), 20_000);
+    timeout.unref?.();
+
+    void (async () => {
+      try {
+        await refreshConfig(ctx);
+        if (controller.signal.aborted) return;
+        if (!cfg.autoCapture || configError || !canUseProjectAutomatically(ctx)) return;
+        const branch = ctx.sessionManager.getBranch() as unknown[];
+        if (!shouldAutoCaptureOnSettled(branch, cfg.captureMinChars)) return;
+        const message = cfg.useHookFlow
+          ? await runHook(cfg, ctx, "pre-compact", "settled", controller.signal)
+          : await captureSession(cfg, ctx, undefined, controller.signal);
+        if (controller.signal.aborted || !message) return;
+        pi.appendEntry(ENTRY_TYPE, { kind: "capture", message, at: new Date().toISOString() });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          notify(ctx, `Basic Memory capture failed: ${formatError(error)}`, "warning");
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (settledCaptureAbort === controller) settledCaptureAbort = undefined;
+      }
+    })();
   });
 
   pi.registerCommand("bm-status", {
