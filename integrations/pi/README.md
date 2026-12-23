@@ -49,6 +49,7 @@ Keys:
 - `recallTimeframe`: search window for recalls, default `7d`.
 - `useHookFlow`: use `bm hook --harness pi` for automatic lifecycle recall/capture, default `true`.
 - `autoRecall`: inject one bounded recall before the first agent turn, default `true`; requires Pi project trust (`ctx.isProjectTrusted()`) or `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
+  In hook mode Pi ranks recent checkpoint excerpts locally against the first request. It includes at most two matching sessions, or the latest one for an explicit topic-free continuation. An unrelated request gets no recent sessions. This is a filter on the startup brief, not a full search: use `/bm-recall [topic]` for older work.
 - `autoCapture`: capture after settled turns and before compaction, default `true`; requires Pi project trust (`ctx.isProjectTrusted()`) or `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
 - `captureMinChars`: minimum session text before auto-capture, default `80`.
 - `mcpServerName`: runtime MCP server name in MCP mode, default `basic-memory`.

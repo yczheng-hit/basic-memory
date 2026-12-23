@@ -7,6 +7,7 @@ import { BmCommandError, bmCommandParts, projectArgs, runBm, runBmJson } from ".
 import { parseConfig, resolveConfigPath, type BasicMemoryPiConfig } from "./config.ts";
 import { buildCaptureDraft, captureTurns, extractSessionTurns } from "./session.ts";
 import { deriveUserRequest } from "./skill-prompt.ts";
+import { selectStartupBrief } from "./startup-recall.ts";
 
 interface SearchResponse {
   results?: Array<{
@@ -68,7 +69,8 @@ async function runHook(
     cfg,
     ["hook", verb, "--harness", "pi", "--project-dir", ctx.cwd],
     {
-      stdin: hookPayload(ctx, trigger, entries),
+      // Match the first request locally; only capture hooks need the conversation.
+      stdin: hookPayload(ctx, trigger, verb === "session-start" ? [] : entries),
       signal,
       timeoutMs: verb === "session-start" ? 30_000 : 45_000,
     },
@@ -497,11 +499,14 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
     prefetchedStartupRecall = undefined;
     if (!shouldAutoRecall(ctx.sessionManager.getBranch() as unknown[])) return;
     try {
+      const request = deriveUserRequest(event.prompt);
       const content = cfg.useHookFlow
-        ? (prefetched ? await prefetched : await runHook(cfg, ctx, "session-start", "startup", ctx.signal))
-        : hasProjectMapping()
-          ? await buildRecall(cfg, deriveUserRequest(event.prompt), ctx.signal)
-          : SETUP_GUIDANCE;
+        ? selectStartupBrief(
+            (await (prefetched ?? runHook(cfg, ctx, "session-start", "startup", ctx.signal))) ?? "",
+            request,
+            cfg.projectId ?? cfg.project,
+          )
+        : await buildRecall(cfg, request, ctx.signal);
       if (!content) return;
       const formatted = formatAutoRecallContent(content);
       if (!formatted) return;
